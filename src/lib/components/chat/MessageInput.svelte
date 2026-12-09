@@ -56,7 +56,8 @@
 		getUsageTokenCount,
 		getUserPosition,
 		getUserTimezone,
-		getWeekday
+		getWeekday,
+		isValidHttpUrl
 	} from '$lib/utils';
 	import { uploadFileWithProgress, watchFileProcessStatus } from '$lib/apis/files';
 	import { describeUploadError } from '$lib/utils/uploadStatus';
@@ -2404,6 +2405,33 @@
 														if (clipboardData && clipboardData.items) {
 															for (const item of clipboardData.items) {
 																if (item.type === 'text/plain') {
+																	// Pasting only URL(s): auto-attach as webpage(s) so the
+																	// page content is fetched, like "Attach webpage".
+																	// The URL text is still pasted. Shift+paste skips this.
+																	if (!shiftKey) {
+																		const pastedText = clipboardData
+																			.getData('text/plain')
+																			.trim();
+																		const tokens = pastedText ? pastedText.split(/\s+/) : [];
+																		const canUploadWeb =
+																			$_user?.role === 'admin' ||
+																			($_user?.permissions?.chat?.web_upload ?? true);
+
+																		if (
+																			canUploadWeb &&
+																			tokens.length > 0 &&
+																			tokens.length <= 5 &&
+																			tokens.every((t) => isValidHttpUrl(t))
+																		) {
+																			const urls = [...new Set(tokens)].filter(
+																				(url) => !files.some((f) => f.url === url)
+																			);
+																			if (urls.length > 0) {
+																				onUpload({ type: 'web', data: urls });
+																			}
+																		}
+																	}
+
 																	if (($settings?.largeTextAsFile ?? false) && !shiftKey) {
 																		const text = clipboardData.getData('text/plain');
 
