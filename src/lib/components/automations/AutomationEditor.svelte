@@ -373,7 +373,10 @@
 							<span
 								class="h-1.5 w-1.5 shrink-0 rounded-full {run.status === 'success'
 									? 'bg-emerald-500'
-									: 'bg-red-400'}"
+									: run.status === 'running'
+										? 'animate-pulse bg-amber-400'
+										: 'bg-red-400'}"
+								title={run.status === 'running' ? $i18n.t('Running') : undefined}
 							></span>
 							<span class="text-gray-500 dark:text-gray-400">{formatTime(run.created_at)}</span>
 							{#if run.chat_id}

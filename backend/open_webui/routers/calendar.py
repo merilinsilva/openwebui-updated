@@ -230,7 +230,9 @@ async def get_events(
                 # Only expand into the future — past runs are handled below
                 now_ns = int(time.time_ns())
                 rrule_start = max(start_ns, now_ns)
-                instances = expand_recurring_event(virtual, rrule_start, end_ns, tz=user.timezone)
+                # CHOn: automations run in their own stored timezone
+                auto_tz = (auto.data or {}).get('timezone') or user.timezone
+                instances = expand_recurring_event(virtual, rrule_start, end_ns, tz=auto_tz)
                 for inst in instances:
                     expanded.append(CalendarEventUserResponse(**inst))
 

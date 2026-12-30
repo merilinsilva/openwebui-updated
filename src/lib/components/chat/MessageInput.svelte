@@ -89,18 +89,14 @@
 	import Spinner from '../common/Spinner.svelte';
 
 	import XMark from '../icons/XMark.svelte';
-	import GlobeAlt from '../icons/GlobeAlt.svelte';
-	import Photo from '../icons/Photo.svelte';
 	import Wrench from '../icons/Wrench.svelte';
-	import Sparkles from '../icons/Sparkles.svelte';
 	import Mic from '../icons/Mic.svelte';
 
 	import InputVariablesModal from './MessageInput/InputVariablesModal.svelte';
 	import Voice from '../icons/Voice.svelte';
-	import Terminal from '../icons/Terminal.svelte';
 	import IntegrationsMenu from './MessageInput/IntegrationsMenu.svelte';
 	import TerminalMenu from './MessageInput/TerminalMenu.svelte';
-	import Component from '../icons/Component.svelte';
+	import McpConnectionsMenu from './MessageInput/McpConnectionsMenu.svelte';
 	import PlusAlt from '../icons/PlusAlt.svelte';
 	import Dropdown from '../common/Dropdown.svelte';
 
@@ -684,21 +680,7 @@
 
 	let showTools = false;
 
-	// Editor instance, used by the labelled toolbar buttons to open the "/" and "#" pickers.
-	let chatInputEditor = null;
 
-	const openCommandPicker = (char: string) => {
-		const editor = chatInputEditor;
-		if (!editor || editor.isDestroyed) return;
-		const { from } = editor.state.selection;
-		const before = editor.state.doc.textBetween(Math.max(0, from - 1), from, '\n', '\n');
-		// The pickers only open at the start of a word, so separate from the previous text.
-		editor
-			.chain()
-			.focus()
-			.insertContent(before && !/\s/.test(before) ? ` ${char}` : char)
-			.run();
-	};
 
 	// Mirrors the check Chat.svelte uses before sending memories with a request.
 	$: memoryOn =
@@ -856,6 +838,35 @@
 	);
 	$: hasDirectToolServerAccess =
 		$_user?.role === 'admin' || ($_user?.permissions?.features?.direct_tool_servers ?? true);
+	// Tools and Terminal live in the + menu (Advanced Functionalities); their dropdowns open
+	// from invisible anchors on the + button.
+	let showIntegrationsDropdown = false;
+	$: terminalBusy =
+		generating || (!!history?.currentId && history.messages[history.currentId]?.done != true);
+	$: selectedTerminalLabel = (() => {
+		const system = ($terminalServers ?? []).find((t) => t.id && t.id === $selectedTerminalId);
+		const direct = ($settings?.terminalServers ?? []).find((t) => t.url === $selectedTerminalId);
+		return (
+			system?.name ||
+			system?.id ||
+			direct?.name ||
+			direct?.url?.replace(/^https?:\/\//, '') ||
+			''
+		);
+	})();
+
+	// Skills picked from the + menu: the same mention tag the "/" menu produces.
+	const attachSkill = (skill) => {
+		if (!skill?.id) return;
+		if ((prompt ?? '').includes(`<$${skill.id}`)) {
+			focus();
+			return;
+		}
+		const label = (skill.name ?? skill.id).replace(/[<>&|]/g, '').trim() || skill.id;
+		const current = (prompt ?? '').trimEnd();
+		setText(`${current ? `${current} ` : ''}<$${skill.id}|${label}> `);
+	};
+
 	$: showTerminalSelector =
 		terminalCapableModels.length > 0 &&
 		(($terminalServers ?? []).some((t) => t.id) ||
@@ -2274,7 +2285,6 @@
 											{#key $settings?.showFormattingToolbar ?? false}
 												<RichTextInput
 													bind:this={chatInputElement}
-													bind:editor={chatInputEditor}
 													id="chat-input"
 													editable={!showInputModal}
 													onChange={(content) => {
@@ -2468,6 +2478,7 @@
 
 							<div class=" flex justify-between mt-0.5 mb-2 mx-0.5 max-w-full" dir="ltr">
 								<div class="ml-1 self-end flex items-center flex-1 min-w-0">
+									<div class="relative flex shrink-0">
 									<InputMenu
 										bind:files
 										selectedModels={selectedModelIds}
@@ -2521,6 +2532,21 @@
 											}
 										}}
 										{onUpload}
+										onSelectPrompt={(p) => insertTextAtCursor(p?.content ?? '')}
+										onSelectSkill={attachSkill}
+										showTools={showIntegrationsMenu}
+										toolsCount={(selectedToolIds ?? []).length}
+										onOpenTools={async () => {
+											await tick();
+											showIntegrationsDropdown = true;
+										}}
+										showTerminal={showTerminalSelector}
+										terminalLabel={selectedTerminalLabel}
+										terminalDisabled={terminalBusy}
+										onOpenTerminal={async () => {
+											await tick();
+											showTerminalMenu = true;
+										}}
 										onClose={async () => {
 											await tick();
 
@@ -2539,45 +2565,11 @@
 										</button>
 									</InputMenu>
 
-									<div class="flex flex-1 items-center gap-1 ml-1 min-w-0 overflow-x-auto scrollbar-none">
-									<!-- Labelled shortcuts that open the same pickers as typing "/" and "#". -->
-									<Tooltip
-										content={$i18n.t('Type / to insert a prompt or skill')}
-										placement="top"
-										className="flex shrink-0"
-									>
-										<button
-											type="button"
-											id="input-prompts-skills-button"
-											class={labelledButtonClass}
-											aria-label={$i18n.t('Prompts & Skills')}
-											on:click={() => openCommandPicker('/')}
-										>
-											<span class="font-medium" aria-hidden="true">/</span>
-											<span class="hidden @md:inline">{$i18n.t('Prompts & Skills')}</span>
-										</button>
-									</Tooltip>
-
-									<Tooltip
-										content={$i18n.t('Type # to add knowledge')}
-										placement="top"
-										className="flex shrink-0"
-									>
-										<button
-											type="button"
-											id="input-knowledge-button"
-											class={labelledButtonClass}
-											aria-label={$i18n.t('Knowledge')}
-											on:click={() => openCommandPicker('#')}
-										>
-											<span class="font-medium" aria-hidden="true">#</span>
-											<span class="hidden @md:inline">{$i18n.t('Knowledge')}</span>
-										</button>
-									</Tooltip>
-
+										<!-- Invisible anchors: Tools and Terminal open from the + menu, at the + button. -->
 										{#if showIntegrationsMenu}
-											<div class="flex shrink-0">
+											<div class="pointer-events-none absolute left-0 top-0 opacity-0" aria-hidden="true">
 											<IntegrationsMenu
+												bind:show={showIntegrationsDropdown}
 												selectedModels={selectedModelIds}
 												{toggleFilters}
 												{showWebSearchButton}
@@ -2610,24 +2602,25 @@
 													chatInput?.focus();
 												}}
 											>
-												<button
-													type="button"
-													id="integration-menu-button"
-													class={labelledButtonClass}
-													aria-label={$i18n.t('Tools')}
-												>
-													<Component className="size-4" strokeWidth="1.5" />
-													<span class="hidden @md:inline">{$i18n.t('Tools')}</span>
-													{#if (selectedToolIds ?? []).length > 0}
-														<span
-															class="min-w-4 rounded-full bg-gray-100 dark:bg-gray-800 px-1 text-center text-[0.6875rem] text-gray-600 dark:text-gray-300"
-															>{(selectedToolIds ?? []).length}</span
-														>
-													{/if}
-												</button>
+												<span class="block size-[1.875rem]"></span>
 											</IntegrationsMenu>
 											</div>
 										{/if}
+										{#if showTerminalSelector}
+											<div class="pointer-events-none absolute left-0 top-0 opacity-0" aria-hidden="true">
+												<TerminalMenu bind:show={showTerminalMenu} disabled={terminalBusy} />
+											</div>
+										{/if}
+									</div>
+
+									<div class="flex flex-1 items-center gap-1 ml-1 min-w-0 overflow-x-auto scrollbar-none">
+										<!-- MCP servers only, each with an on/off switch for this chat. -->
+										<McpConnectionsMenu
+											bind:selectedToolIds
+											buttonClass={labelledButtonClass}
+											oauthRedirectHandler={(tool) => oauthRedirectHandler(tool, chatInputDraft)}
+										/>
+
 
 										{#if selectedModelIds.length === 1 && $models.find((m) => m.id === selectedModelIds[0])?.has_user_valves}
 											<div class="ml-1 flex gap-1.5 shrink-0">
@@ -2674,127 +2667,8 @@
 
 											<!-- No separate skills counter: the model's skills still apply; users add more via "/ Prompts & skills". -->
 
-											{#each selectedFilterIds as filterId (filterId)}
-												{@const filter = toggleFilters.find((f) => f.id === filterId)}
-												{#if filter}
-													<Tooltip content={filter?.name} placement="top">
-														<button
-															on:click|preventDefault={() => {
-																if (
-																	filter?.has_user_valves &&
-																	($_user?.role === 'admin' ||
-																		($_user?.permissions?.chat?.valves ?? true))
-																) {
-																	selectedValvesType = 'function';
-																	selectedValvesItemId = filterId;
-																	showValvesModal = true;
-																} else {
-																	selectedFilterIds = selectedFilterIds.filter(
-																		(id) => id !== filterId
-																	);
-																}
-															}}
-															type="button"
-															class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {selectedFilterIds.includes(
-																filterId
-															)
-																? 'text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-600/10 border border-sky-200/40 dark:border-sky-500/20'
-																: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '} capitalize"
-														>
-															{#if filter?.icon}
-																<div class="size-4 items-center flex justify-center">
-																	<img
-																		src={filter.icon}
-																		class="size-3.5 {filter.icon.includes('data:image/svg')
-																			? 'dark:invert-[80%]'
-																			: ''}"
-																		style="fill: currentColor;"
-																		alt={filter.name}
-																	/>
-																</div>
-															{:else}
-																<Sparkles className="size-4" strokeWidth="1.75" />
-															{/if}
-															<!-- svelte-ignore a11y-click-events-have-key-events -->
-															<!-- svelte-ignore a11y-no-static-element-interactions -->
-															<div
-																class="hidden group-hover:block"
-																on:click={(e) => {
-																	e.stopPropagation();
-																	e.preventDefault();
-																	selectedFilterIds = selectedFilterIds.filter(
-																		(id) => id !== filterId
-																	);
-																}}
-															>
-																<XMark className="size-4" strokeWidth="1.75" />
-															</div>
-														</button>
-													</Tooltip>
-												{/if}
-											{/each}
-
-											{#if webSearchEnabled && showWebSearchButton}
-												<Tooltip content={$i18n.t('Web Search')} placement="top">
-													<button
-														on:click|preventDefault={() => (webSearchEnabled = !webSearchEnabled)}
-														type="button"
-														class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {webSearchEnabled ||
-														($settings?.webSearch ?? false) === 'always'
-															? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-600/10 border border-sky-200/40 dark:border-sky-500/20'
-															: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
-													>
-														<GlobeAlt className="size-4" strokeWidth="1.75" />
-														<div class="hidden group-hover:block">
-															<XMark className="size-4" strokeWidth="1.75" />
-														</div>
-													</button>
-												</Tooltip>
-											{/if}
-
-											{#if imageGenerationEnabled && showImageGenerationButton}
-												<Tooltip content={$i18n.t('Image')} placement="top">
-													<button
-														on:click|preventDefault={() =>
-															(imageGenerationEnabled = !imageGenerationEnabled)}
-														type="button"
-														class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {imageGenerationEnabled
-															? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
-															: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
-													>
-														<Photo className="size-4" strokeWidth="1.75" />
-														<div class="hidden group-hover:block">
-															<XMark className="size-4" strokeWidth="1.75" />
-														</div>
-													</button>
-												</Tooltip>
-											{/if}
-
-											{#if codeInterpreterEnabled && showCodeInterpreterButton}
-												<Tooltip content={$i18n.t('Code Interpreter')} placement="top">
-													<button
-														aria-label={codeInterpreterEnabled
-															? $i18n.t('Disable Code Interpreter')
-															: $i18n.t('Enable Code Interpreter')}
-														aria-pressed={codeInterpreterEnabled}
-														on:click|preventDefault={() =>
-															(codeInterpreterEnabled = !codeInterpreterEnabled)}
-														type="button"
-														class=" group p-[0.375rem] flex gap-1.5 items-center text-sm transition-colors duration-300 max-w-full overflow-hidden {codeInterpreterEnabled
-															? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
-															: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '} {($settings?.highContrastMode ??
-														false)
-															? 'm-1'
-															: 'focus:outline-hidden rounded-full'}"
-													>
-														<Terminal className="size-3.5" strokeWidth="2" />
-
-														<div class="hidden group-hover:block">
-															<XMark className="size-4" strokeWidth="1.75" />
-														</div>
-													</button>
-												</Tooltip>
-											{/if}
+											<!-- Active connectors (filters, web search, image, code interpreter) are managed in
+											     + > Advanced Functionalities > Tools and not shown here. -->
 
 											{#each pendingOAuthTools as pendingTool (pendingTool.id)}
 												<Tooltip content={$i18n.t('Click to connect')} placement="top">
@@ -2812,15 +2686,6 @@
 												</Tooltip>
 											{/each}
 
-											<!-- Terminal Server Selector -->
-											{#if showTerminalSelector}
-												<TerminalMenu
-													bind:show={showTerminalMenu}
-													disabled={generating ||
-														(!!history?.currentId &&
-															history.messages[history.currentId]?.done != true)}
-												/>
-											{/if}
 										</div>
 									</div>
 								</div>

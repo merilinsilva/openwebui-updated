@@ -2,7 +2,8 @@
 	import { getContext, onMount, tick } from 'svelte';
 	import { fly } from 'svelte/transition';
 
-	import { config, user, tools as _tools, mobile, knowledge } from '$lib/stores';
+	import { config, user, tools as _tools, mobile, knowledge, skills as _skills } from '$lib/stores';
+	import { getPrompts } from '$lib/apis/prompts';
 	import { getKnowledgeBases } from '$lib/apis/knowledge';
 
 	import { createPicker } from '$lib/utils/google-drive-picker';
@@ -27,6 +28,10 @@
 	import Knowledge from './InputMenu/Knowledge.svelte';
 	import AttachWebpageModal from './AttachWebpageModal.svelte';
 	import GlobeAlt from '$lib/components/icons/GlobeAlt.svelte';
+	import BookOpen from '$lib/components/icons/BookOpen.svelte';
+	import Cube from '$lib/components/icons/Cube.svelte';
+	import Component from '$lib/components/icons/Component.svelte';
+	import TerminalIcon from '$lib/components/icons/Terminal.svelte';
 
 	const i18n = getContext('i18n');
 
@@ -46,6 +51,40 @@
 	export let onClose: Function;
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
+
+	// Prompt and skill libraries, attached to the message from this menu.
+	export let onSelectPrompt: (prompt) => void = () => {};
+	export let onSelectSkill: (skill) => void = () => {};
+
+	// "Advanced Functionalities": open the Tools menu and the terminal picker.
+	export let showTools = false;
+	export let toolsCount = 0;
+	export let onOpenTools: () => void = () => {};
+	export let showTerminal = false;
+	export let terminalLabel = '';
+	export let terminalDisabled = false;
+	export let onOpenTerminal: () => void = () => {};
+
+	let promptItems = null;
+	let libraryQuery = '';
+
+	$: if (tab === 'prompts' && promptItems === null) {
+		getPrompts(localStorage.token)
+			.then((res) => (promptItems = (res ?? []).filter((p) => p?.is_active !== false)))
+			.catch(() => (promptItems = []));
+	}
+	$: if (tab !== 'prompts' && tab !== 'skills') libraryQuery = '';
+
+	const matchesQuery = (text: string) =>
+		!libraryQuery.trim() || text.toLowerCase().includes(libraryQuery.trim().toLowerCase());
+
+	$: filteredPrompts = (promptItems ?? [])
+		.filter((p) => matchesQuery(`${p.name} ${p.command}`))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	$: filteredSkills = ($_skills ?? [])
+		.filter((s) => s?.is_active !== false)
+		.filter((s) => matchesQuery(`${s.name} ${s.description ?? ''}`))
+		.sort((a, b) => a.name.localeCompare(b.name));
 
 	let show = false;
 	let tab = '';
@@ -137,52 +176,12 @@
 	</Tooltip>
 
 	<div slot="content">
-		<DropdownMenu className="w-70 max-h-72 overflow-hidden transition">
+		<DropdownMenu className="w-70 max-h-[28rem] overflow-hidden transition">
 			{#if tab === ''}
 				<div
-					class="max-h-72 overflow-y-auto overflow-x-hidden scrollbar-thin"
+					class="max-h-[28rem] overflow-y-auto overflow-x-hidden scrollbar-thin"
 					in:fly={{ x: -20, duration: 150 }}
 				>
-					{#if toolPermissionsEnabled}
-						<button
-							class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl"
-							on:click={() => {
-								tab = 'tool_permissions';
-							}}
-						>
-							<svg
-								class="size-3.5 shrink-0"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							>
-								<path d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" />
-							</svg>
-
-							<div class="flex items-center w-full justify-between min-w-0">
-								<div class="line-clamp-1">
-									{$i18n.t('Tool Permissions')}
-								</div>
-
-								<div class="flex items-center gap-2 min-w-0">
-									<div class="text-xs text-gray-500 truncate">
-										{$i18n.t(
-											toolApprovalModes.find((mode) => mode.value === toolApprovalMode)?.label ??
-												'Full access'
-										)}
-									</div>
-									<div class="text-gray-500">
-										<ChevronRight />
-									</div>
-								</div>
-							</div>
-						</button>
-
-						<div class="h-px mx-1 my-1 bg-gray-100 dark:bg-gray-800"></div>
-					{/if}
 
 					<Tooltip
 						content={fileUploadCapableModels.length !== selectedModels.length
@@ -210,61 +209,7 @@
 						</button>
 					</Tooltip>
 
-					<Tooltip
-						content={fileUploadCapableModels.length !== selectedModels.length
-							? $i18n.t('Model(s) do not support file upload')
-							: !fileUploadEnabled
-								? $i18n.t('You do not have permission to upload files.')
-								: ''}
-						className="w-full"
-					>
-						<button
-							class="flex w-full gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl {!fileUploadEnabled
-								? 'opacity-50'
-								: ''}"
-							type="button"
-							on:click={() => {
-								if (fileUploadEnabled) {
-									if (!detectMobile()) {
-										screenCaptureHandler();
-									} else {
-										const cameraInputElement = document.getElementById('camera-input');
 
-										if (cameraInputElement) {
-											cameraInputElement.click();
-										}
-									}
-									show = false;
-								}
-							}}
-						>
-							<Camera />
-							<div class=" line-clamp-1">{$i18n.t('Capture')}</div>
-						</button>
-					</Tooltip>
-
-					<Tooltip
-						content={!webUploadEnabled
-							? $i18n.t('You do not have permission to upload web content.')
-							: ''}
-						className="w-full"
-					>
-						<button
-							class="flex w-full gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl {!webUploadEnabled
-								? 'opacity-50'
-								: ''}"
-							type="button"
-							on:click={() => {
-								if (webUploadEnabled) {
-									showAttachWebpageModal = true;
-									show = false;
-								}
-							}}
-						>
-							<GlobeAlt />
-							<div class="line-clamp-1">{$i18n.t('Attach Webpage')}</div>
-						</button>
-					</Tooltip>
 
 					<Tooltip
 						content={fileUploadCapableModels.length !== selectedModels.length
@@ -359,6 +304,22 @@
 							</div>
 						</button>
 					</Tooltip>
+
+					<button class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl" on:click={() => (tab = 'prompts')}>
+						<BookOpen className="size-3.5" strokeWidth="1.5" />
+						<div class="flex items-center w-full justify-between">
+							<div class="line-clamp-1">{$i18n.t('Attach Prompts')}</div>
+							<div class="text-gray-500"><ChevronRight /></div>
+						</div>
+					</button>
+
+					<button class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl" on:click={() => (tab = 'skills')}>
+						<Cube className="size-3.5" strokeWidth="1.5" />
+						<div class="flex items-center w-full justify-between">
+							<div class="line-clamp-1">{$i18n.t('Attach Skills')}</div>
+							<div class="text-gray-500"><ChevronRight /></div>
+						</div>
+					</button>
 
 					<Tooltip
 						content={fileUploadCapableModels.length !== selectedModels.length
@@ -541,6 +502,163 @@
 							</button>
 						{/if}
 					{/if}
+
+					<!-- Advanced Functionalities: capture, webpages, tools and the terminal. -->
+					<div class="h-px mx-1 my-1 bg-gray-100 dark:bg-gray-800"></div>
+					<div
+						class="px-2 pt-1 pb-0.5 text-[0.6875rem] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500"
+					>
+						{$i18n.t('Advanced Functionalities')}
+					</div>
+
+					<Tooltip
+						content={fileUploadCapableModels.length !== selectedModels.length
+							? $i18n.t('Model(s) do not support file upload')
+							: !fileUploadEnabled
+								? $i18n.t('You do not have permission to upload files.')
+								: ''}
+						className="w-full"
+					>
+						<button
+							class="flex w-full gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl {!fileUploadEnabled
+								? 'opacity-50'
+								: ''}"
+							type="button"
+							on:click={() => {
+								if (fileUploadEnabled) {
+									if (!detectMobile()) {
+										screenCaptureHandler();
+									} else {
+										const cameraInputElement = document.getElementById('camera-input');
+
+										if (cameraInputElement) {
+											cameraInputElement.click();
+										}
+									}
+									show = false;
+								}
+							}}
+						>
+							<Camera />
+							<div class=" line-clamp-1">{$i18n.t('Capture')}</div>
+						</button>
+					</Tooltip>
+
+					<Tooltip
+						content={!webUploadEnabled
+							? $i18n.t('You do not have permission to upload web content.')
+							: ''}
+						className="w-full"
+					>
+						<button
+							class="flex w-full gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl {!webUploadEnabled
+								? 'opacity-50'
+								: ''}"
+							type="button"
+							on:click={() => {
+								if (webUploadEnabled) {
+									showAttachWebpageModal = true;
+									show = false;
+								}
+							}}
+						>
+							<GlobeAlt />
+							<div class="line-clamp-1">{$i18n.t('Attach Webpage')}</div>
+						</button>
+					</Tooltip>
+
+					{#if showTools}
+						<button
+							class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl"
+							type="button"
+							on:click={() => {
+								show = false;
+								onOpenTools();
+							}}
+						>
+							<Component className="size-3.5" strokeWidth="1.5" />
+							<div class="flex items-center w-full justify-between">
+								<div class="line-clamp-1">{$i18n.t('Tools')}</div>
+								<div class="flex items-center gap-1.5 text-gray-500">
+									{#if toolsCount > 0}
+										<span
+											class="min-w-4 rounded-full bg-gray-100 dark:bg-gray-800 px-1 text-center text-[0.6875rem]"
+											>{toolsCount}</span
+										>
+									{/if}
+									<ChevronRight />
+								</div>
+							</div>
+						</button>
+					{/if}
+
+					{#if showTerminal}
+						<Tooltip
+							content={terminalDisabled ? $i18n.t('Wait until the response has finished.') : ''}
+							className="w-full"
+						>
+							<button
+								class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl {terminalDisabled ? 'opacity-50' : ''}"
+								type="button"
+								on:click={() => {
+									if (terminalDisabled) return;
+									show = false;
+									onOpenTerminal();
+								}}
+							>
+								<TerminalIcon className="size-3.5" strokeWidth="1.5" />
+								<div class="flex items-center w-full justify-between min-w-0">
+									<div class="line-clamp-1">{$i18n.t('Terminal')}</div>
+									<div class="flex items-center gap-1.5 min-w-0 text-gray-500">
+										{#if terminalLabel}
+											<span class="truncate text-xs">{terminalLabel}</span>
+										{/if}
+										<ChevronRight />
+									</div>
+								</div>
+							</button>
+						</Tooltip>
+					{/if}
+
+					{#if toolPermissionsEnabled}
+						<button
+							class="flex gap-2 w-full items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer hover:bg-gray-50/40 dark:hover:bg-gray-800/40 rounded-xl"
+							on:click={() => {
+								tab = 'tool_permissions';
+							}}
+						>
+							<svg
+								class="size-3.5 shrink-0"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="1.5"
+								stroke-linecap="round"
+								stroke-linejoin="round"
+							>
+								<path d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" />
+							</svg>
+
+							<div class="flex items-center w-full justify-between min-w-0">
+								<div class="line-clamp-1">
+									{$i18n.t('Tool Permissions')}
+								</div>
+
+								<div class="flex items-center gap-2 min-w-0">
+									<div class="text-xs text-gray-500 truncate">
+										{$i18n.t(
+											toolApprovalModes.find((mode) => mode.value === toolApprovalMode)?.label ??
+												'Full access'
+										)}
+									</div>
+									<div class="text-gray-500">
+										<ChevronRight />
+									</div>
+								</div>
+							</div>
+						</button>
+
+					{/if}
 				</div>
 			{:else if tab === 'tool_permissions'}
 				<div class="flex max-h-72 flex-col overflow-hidden" in:fly={{ x: 20, duration: 150 }}>
@@ -666,6 +784,92 @@
 					</button>
 
 					<Chats {onSelect} />
+				</div>
+			{:else if tab === 'prompts'}
+				<div class="flex max-h-[28rem] flex-col overflow-hidden" in:fly={{ x: 20, duration: 150 }}>
+					<button
+						class="flex w-full shrink-0 justify-between gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer rounded-xl hover:bg-gray-50/40 dark:hover:bg-gray-800/40"
+						on:click={() => {
+							tab = '';
+						}}
+					>
+						<ChevronLeft />
+						<div class="flex items-center w-full justify-between">
+							<div>{$i18n.t('Prompts')}</div>
+						</div>
+					</button>
+
+					<input
+						class="mx-1 my-1 rounded-lg bg-gray-50 dark:bg-gray-850 px-2 py-1 text-[0.8125rem] outline-hidden"
+						placeholder={$i18n.t('Search prompts')}
+						aria-label={$i18n.t('Search prompts')}
+						bind:value={libraryQuery}
+					/>
+
+					<div class="min-h-0 flex-1 overflow-y-auto scrollbar-thin">
+						{#if filteredPrompts.length === 0}
+							<div class="px-2 py-2 text-xs text-gray-500">{$i18n.t('No prompts found')}</div>
+						{:else}
+							{#each filteredPrompts as p (p.id)}
+								<button
+									class="flex w-full flex-col items-start px-2 py-1 text-left text-[0.8125rem] rounded-xl hover:bg-gray-50/40 dark:hover:bg-gray-800/40"
+									type="button"
+									on:click={() => {
+										onSelectPrompt(p);
+										show = false;
+									}}
+								>
+									<span class="w-full truncate">{p.name}</span>
+									<span class="w-full truncate text-xs text-gray-500"
+										>/{(p.command ?? '').replace(/^\//, '')}</span
+									>
+								</button>
+							{/each}
+						{/if}
+					</div>
+				</div>
+			{:else if tab === 'skills'}
+				<div class="flex max-h-[28rem] flex-col overflow-hidden" in:fly={{ x: 20, duration: 150 }}>
+					<button
+						class="flex w-full shrink-0 justify-between gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal select-none cursor-pointer rounded-xl hover:bg-gray-50/40 dark:hover:bg-gray-800/40"
+						on:click={() => {
+							tab = '';
+						}}
+					>
+						<ChevronLeft />
+						<div class="flex items-center w-full justify-between">
+							<div>{$i18n.t('Skills')}</div>
+						</div>
+					</button>
+
+					<input
+						class="mx-1 my-1 rounded-lg bg-gray-50 dark:bg-gray-850 px-2 py-1 text-[0.8125rem] outline-hidden"
+						placeholder={$i18n.t('Search skills')}
+						aria-label={$i18n.t('Search skills')}
+						bind:value={libraryQuery}
+					/>
+
+					<div class="min-h-0 flex-1 overflow-y-auto scrollbar-thin">
+						{#if filteredSkills.length === 0}
+							<div class="px-2 py-2 text-xs text-gray-500">{$i18n.t('No skills available.')}</div>
+						{:else}
+							{#each filteredSkills as sk (sk.id)}
+								<button
+									class="flex w-full flex-col items-start px-2 py-1 text-left text-[0.8125rem] rounded-xl hover:bg-gray-50/40 dark:hover:bg-gray-800/40"
+									type="button"
+									on:click={() => {
+										onSelectSkill(sk);
+										show = false;
+									}}
+								>
+									<span class="w-full truncate">{sk.name}</span>
+									{#if sk.description}
+										<span class="w-full truncate text-xs text-gray-500">{sk.description}</span>
+									{/if}
+								</button>
+							{/each}
+						{/if}
+					</div>
 				</div>
 			{:else if tab === 'microsoft_onedrive'}
 				<div in:fly={{ x: 20, duration: 150 }}>

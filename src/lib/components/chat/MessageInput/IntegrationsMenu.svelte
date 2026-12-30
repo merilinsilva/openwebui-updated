@@ -68,7 +68,8 @@
 	export let onWebSearchToggle: Function = () => {};
 	export let closeOnOutsideClick = true;
 
-	let show = false;
+	// Opened from the + menu (Advanced Functionalities > Tools).
+	export let show = false;
 	let tab = '';
 
 	let tools: Record<string, IntegrationItem> | null = null;

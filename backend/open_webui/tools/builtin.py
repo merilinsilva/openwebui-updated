@@ -1601,13 +1601,15 @@ async def view_chat(
     chat_id: str,
     __request__: Request = None,
     __user__: dict = None,
+    __metadata__: dict = None,
 ) -> str:
     """
-    Get the full conversation history of a chat by its ID after a relevant
-    previous chat has been identified.
+    Get a compact summary of a chat by its ID after a relevant previous chat
+    has been identified. The full transcript is not returned; files attached
+    in that chat are listed by name and must be re-attached by the user.
 
     :param chat_id: The ID of the chat to retrieve
-    :return: JSON with the chat's id, title, and messages
+    :return: JSON with the chat's id, title, and summary
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
@@ -1616,6 +1618,8 @@ async def view_chat(
         return JSONCodec.dumps({'error': 'User context not available'})
 
     try:
+        from open_webui.utils.chat_reference import get_chat_reference_summary
+
         user_id = __user__.get('id')
 
         chat = await Chats.get_chat_by_id_and_user_id(chat_id, user_id)
@@ -1623,35 +1627,19 @@ async def view_chat(
         if not chat:
             return JSONCodec.dumps({'error': 'Chat not found or access denied'})
 
-        # Extract messages from history
-        messages = []
-        history = chat.chat.get('history', {})
-        msg_dict = history.get('messages', {})
-
-        # Build message chain from currentId
-        current_id = history.get('currentId')
-        visited = set()
-
-        while current_id and current_id not in visited:
-            visited.add(current_id)
-            msg = msg_dict.get(current_id)
-            if msg:
-                messages.append(
-                    {
-                        'role': msg.get('role', ''),
-                        'content': msg.get('content', ''),
-                    }
-                )
-            current_id = msg.get('parentId') if msg else None
-
-        # Reverse to get chronological order
-        messages.reverse()
+        model = (__metadata__ or {}).get('model')
+        summary = await get_chat_reference_summary(
+            __request__,
+            chat,
+            UserModel(**__user__),
+            model_id=model.get('id') if isinstance(model, dict) else model,
+        )
 
         return JSONCodec.dumps(
             {
                 'id': chat.id,
                 'title': chat.title,
-                'messages': messages,
+                'summary': summary,
                 'updated_at': chat.updated_at,
                 'created_at': chat.created_at,
             },
@@ -3740,9 +3728,12 @@ async def create_automation(
         except ValueError as e:
             return JSONCodec.dumps({'error': str(e)})
 
+        # CHOn: the schedule is fixed to the user's timezone at creation
+        tz = user.timezone
+
         # Validate the RRULE
         try:
-            validate_rrule(rrule, tz=user.timezone)
+            validate_rrule(rrule, tz=tz)
         except ValueError as e:
             return JSONCodec.dumps({'error': f'Invalid schedule: {e}'})
 
@@ -3751,7 +3742,6 @@ async def create_automation(
         except HTTPException as e:
             return JSONCodec.dumps({'error': e.detail})
 
-        tz = user.timezone
         form = AutomationForm(
             name=name,
             folder_id=folder_id,
@@ -3764,6 +3754,7 @@ async def create_automation(
                     if metadata.get('chat_id', '').startswith('channel:')
                     else None
                 ),
+                timezone=tz or None,
             ),
             is_active=True,
         )
@@ -3847,10 +3838,13 @@ async def update_automation(
             except ValueError as e:
                 return JSONCodec.dumps({'error': str(e)})
 
+        # CHOn: keep the automation's own timezone; the user's is only a fallback
+        tz = automation.data.get('timezone') or user.timezone
+
         # Validate RRULE if changed
         if rrule is not None:
             try:
-                validate_rrule(new_rrule, tz=user.timezone)
+                validate_rrule(new_rrule, tz=tz)
             except ValueError as e:
                 return JSONCodec.dumps({'error': f'Invalid schedule: {e}'})
 
@@ -3859,7 +3853,6 @@ async def update_automation(
         except HTTPException as e:
             return JSONCodec.dumps({'error': e.detail})
 
-        tz = user.timezone
         form = AutomationForm(
             name=new_name,
             folder_id=new_folder_id,
@@ -3868,6 +3861,8 @@ async def update_automation(
                 model_id=new_model_id,
                 rrule=new_rrule,
                 target=AutomationTarget(**automation.data['target']) if automation.data.get('target') else None,
+                terminal=automation.data.get('terminal'),
+                timezone=tz or None,
             ),
             is_active=automation.is_active,
         )
@@ -3951,7 +3946,9 @@ async def list_automations(
                     'rrule': rrule,
                     'is_active': item.is_active,
                     'last_run_at': item.last_run_at,
-                    'next_runs': next_n_runs_ns(rrule, tz=user.timezone if user else None),
+                    'next_runs': next_n_runs_ns(
+                        rrule, tz=item.data.get('timezone') or (user.timezone if user else None)
+                    ),
                 }
             )
 
@@ -3998,7 +3995,7 @@ async def toggle_automation(
         rrule = automation.data.get('rrule', '')
         toggled = await Automations.toggle(
             automation_id,
-            next_run_ns(rrule, tz=user.timezone if user else None),
+            next_run_ns(rrule, tz=automation.data.get('timezone') or (user.timezone if user else None)),
         )
 
         return JSONCodec.dumps(

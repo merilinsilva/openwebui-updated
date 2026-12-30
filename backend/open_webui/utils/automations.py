@@ -50,6 +50,14 @@ SCHEDULER_POLL_INTERVAL = int(os.getenv('SCHEDULER_POLL_INTERVAL', os.getenv('AU
 TIMER_POLL_INTERVAL = int(os.getenv('TIMER_POLL_INTERVAL', '1'))
 CALENDAR_ALERT_LOOKAHEAD_MINUTES = int(os.getenv('CALENDAR_ALERT_LOOKAHEAD_MINUTES', '10'))
 
+# CHOn: how long an automation run may take before it is recorded as an
+# error (the reply itself keeps going and still lands in the chat).
+AUTOMATION_RUN_TIMEOUT = int(os.getenv('AUTOMATION_RUN_TIMEOUT', '1800'))
+# CHOn: runs still 'running' after this long belong to a replica that
+# stopped mid-run; they are marked as interrupted.
+AUTOMATION_STALE_RUN_AFTER = AUTOMATION_RUN_TIMEOUT + 600
+AUTOMATION_STALE_SWEEP_INTERVAL = 300
+
 
 ####################
 # RRULE Helpers
@@ -70,6 +78,26 @@ def _resolve_tz(tz: str = None) -> Optional[ZoneInfo]:
     except (KeyError, Exception):
         log.warning('Unknown timezone %r — falling back to server time', tz)
         return None
+
+
+def is_valid_timezone(tz: Optional[str]) -> bool:
+    if not tz:
+        return False
+    try:
+        ZoneInfo(tz)
+        return True
+    except Exception:
+        return False
+
+
+def automation_timezone(data: Optional[dict], fallback: Optional[str] = None) -> Optional[str]:
+    """CHOn: timezone an automation's schedule runs in.
+
+    The timezone stored on the automation wins. The owner's current
+    timezone (*fallback*) is only used for automations saved before the
+    field existed.
+    """
+    return (data or {}).get('timezone') or fallback
 
 
 def _parse_rule(s: str, now: Optional[datetime] = None):
@@ -230,6 +258,7 @@ async def scheduler_worker_loop(app) -> None:
         SCHEDULER_POLL_INTERVAL,
     )
     next_scheduler_poll = 0.0
+    next_stale_sweep = 0.0
 
     while True:
         try:
@@ -256,10 +285,18 @@ async def scheduler_worker_loop(app) -> None:
                         batch = await Automations.claim_due(int(time.time_ns()), limit=10, db=db)
                     if batch:
                         log.info('Claimed %s due automation(s)', len(batch))
-                    for automation in batch:
-                        asyncio.create_task(execute_automation(app, automation))
+                    for automation, run_id in batch:
+                        spawn_automation(app, automation, run_id=run_id)
                 except Exception:
                     log.exception('Scheduler: automation error')
+
+                # CHOn: runs left 'running' by a replica that stopped mid-run
+                if now >= next_stale_sweep:
+                    next_stale_sweep = now + AUTOMATION_STALE_SWEEP_INTERVAL
+                    try:
+                        await _mark_interrupted_runs(app)
+                    except Exception:
+                        log.exception('Scheduler: interrupted-run sweep error')
 
             # ── Calendar Alerts ──
             if await Config.get('calendar.enable'):
@@ -277,6 +314,121 @@ async def scheduler_worker_loop(app) -> None:
 ##########################
 # Execute
 ####################
+
+
+# Strong references: the event loop only keeps weak references to tasks,
+# so an unreferenced automation task could be garbage-collected mid-run.
+_automation_tasks: set[asyncio.Task] = set()
+
+
+def spawn_automation(app, automation: AutomationModel, run_id: Optional[str] = None) -> asyncio.Task:
+    task = asyncio.create_task(execute_automation(app, automation, run_id=run_id))
+    _automation_tasks.add(task)
+    task.add_done_callback(_automation_tasks.discard)
+    return task
+
+
+async def _ensure_model_loaded(request: Request, model_id: str, user) -> None:
+    """CHOn: make sure this replica's model list contains *model_id*.
+
+    After a restart (or a connection settings save) app.state.MODELS is
+    empty until a browser loads the model list. Without this, an
+    automation that runs first would resolve no tools, filters or default
+    features for its model.
+    """
+    if model_id in (getattr(request.app.state, 'MODELS', None) or {}):
+        return
+    from open_webui.utils.models import get_all_models
+
+    try:
+        await get_all_models(request, user=user)
+    except Exception:
+        log.exception('Automation: failed to load models for %s', model_id)
+
+
+def _format_error(error) -> str:
+    if isinstance(error, dict):
+        return str(error.get('content') or error.get('message') or error)
+    if error is True:
+        return 'The reply ended with an error'
+    return str(error)
+
+
+async def _await_chat_tasks(result) -> Optional[str]:
+    """CHOn: wait for the background chat task(s) started by chat_completion.
+
+    chat_completion only starts the reply and returns task_ids. Recording
+    'success' at that point hid every error that happened while the model
+    was answering. Returns an error message, or None if the task(s)
+    finished.
+    """
+    from open_webui.tasks import tasks as running_tasks
+
+    task_ids = result.get('task_ids') if isinstance(result, dict) else None
+    pending = [running_tasks[tid] for tid in task_ids or [] if tid in running_tasks]
+    if not pending:
+        # Already finished (or never started); the saved message tells.
+        return None
+
+    done, not_done = await asyncio.wait(pending, timeout=AUTOMATION_RUN_TIMEOUT)
+    if not_done:
+        return f'The reply did not finish within {AUTOMATION_RUN_TIMEOUT} seconds'
+    for task in done:
+        if task.cancelled():
+            return 'The reply was stopped before it finished'
+        if task.exception() is not None:
+            return _format_error(task.exception()) or 'The reply failed'
+    return None
+
+
+async def _chat_reply_error(chat_id: str, message_id: str) -> Optional[str]:
+    """CHOn: read the saved assistant message and say why it failed, if it did."""
+    from open_webui.utils.misc import get_output_text
+
+    message = await Chats.get_message_by_id_and_message_id(chat_id, message_id) or {}
+    if message.get('error'):
+        return _format_error(message['error'])
+    if message.get('stopped'):
+        return 'The reply was stopped before it finished'
+    if not message.get('done'):
+        return 'The reply did not finish'
+    text = message.get('content') or get_output_text(message.get('output'))
+    if not text or not str(text).strip():
+        return 'The reply was empty'
+    return None
+
+
+async def _channel_reply_error(message_id: str) -> Optional[str]:
+    """CHOn: same as _chat_reply_error for channel targets.
+
+    The channel event emitter writes errors into the message content as
+    'Error: ...'.
+    """
+    from open_webui.models.messages import Messages
+
+    message = await Messages.get_message_by_id(message_id)
+    content = (message.content if message else '') or ''
+    if content.startswith('Error: '):
+        return content.removeprefix('Error: ')
+    if not content.strip():
+        return 'The reply was empty'
+    return None
+
+
+async def _mark_interrupted_runs(app) -> None:
+    """CHOn: mark runs whose replica stopped mid-run as errors."""
+    cutoff_ns = int(time.time_ns()) - AUTOMATION_STALE_RUN_AFTER * 1_000_000_000
+    error = 'Run was interrupted (the server stopped or restarted while it was running)'
+    stale = await AutomationRuns.mark_stale_running(cutoff_ns, error)
+    for run in stale:
+        log.warning('Automation %s: run %s was interrupted', run.automation_id, run.id)
+        automation = await Automations.get_by_id(run.automation_id)
+        await publish_event(
+            app,
+            EVENTS.AUTOMATION_RUN_FAILED,
+            subject_id=run.automation_id,
+            data={'name': automation.name if automation else '', 'error': error},
+        )
 
 
 def _build_request(
@@ -397,14 +549,16 @@ async def _execute_channel_automation(
     prompt: str,
     model_id: str,
     token: str,
+    run_id: str,
 ) -> None:
     target = automation.data.get('target') or {}
     channel_id = target.get('channel_id')
     if not channel_id or not await Config.get('channels.enable'):
         raise ValueError('Channel not found')
 
-    model = getattr(app.state, 'MODELS', {}).get(model_id, {})
     request = _build_request(app, token=token)
+    await _ensure_model_loaded(request, model_id, user)
+    model = getattr(app.state, 'MODELS', {}).get(model_id, {})
 
     from open_webui.routers.channels import new_message_handler
 
@@ -467,49 +621,45 @@ async def _execute_channel_automation(
     if filter_ids:
         form_data['filter_ids'] = filter_ids
 
-    await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+    chat_id = f'channel:{channel.id}'
+    await AutomationRuns.set_chat_id(run_id, chat_id)
 
-    from open_webui.socket.main import sio
+    result = await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
 
-    await sio.emit(
-        'automation:result',
-        {
-            'automation_id': automation.id,
-            'name': automation.name,
-            'chat_id': f'channel:{channel.id}',
-            'message_id': assistant_message.id,
-            'status': 'success',
-        },
-        room=f'user:{automation.user_id}',
-    )
+    # CHOn: record the real outcome, not just that the reply started
+    error = await _await_chat_tasks(result) or await _channel_reply_error(assistant_message.id)
 
-    await _record_run(automation.id, 'success', chat_id=f'channel:{channel.id}')
-    await publish_event(
+    await _finish_automation_run(
         app,
-        EVENTS.AUTOMATION_RUN_COMPLETED,
-        actor=user,
-        subject_id=automation.id,
-        data={'name': automation.name, 'channel_id': channel.id, 'message_id': assistant_message.id},
+        automation,
+        run_id,
+        user=user,
+        chat_id=chat_id,
+        error=error,
+        event_data={'channel_id': channel.id, 'message_id': assistant_message.id},
     )
 
 
-async def execute_automation(app, automation: AutomationModel) -> None:
+async def execute_automation(app, automation: AutomationModel, run_id: Optional[str] = None) -> None:
     """Execute an automation through the full chat completion pipeline.
 
     Creates a real chat or channel message, then calls chat_completion exactly like the frontend:
     session_id + chat_id + message_id → async task → pipeline handles everything
     (filters, model params, knowledge/RAG, tools, DB saves, webhooks).
+
+    CHOn: *run_id* is the 'running' automation_run row created when the
+    automation was claimed; manual runs ("Run now") create it here. The
+    run is finished with the real outcome once the reply has ended.
     """
+    user = None
     try:
+        if run_id is None:
+            async with get_async_db() as db:
+                run_id = (await AutomationRuns.insert(automation.id, 'running', db=db)).id
+
         user = await Users.get_user_by_id(automation.user_id)
         if not user:
-            await _record_run(automation.id, 'error', error='User not found')
-            await publish_event(
-                app,
-                EVENTS.AUTOMATION_RUN_FAILED,
-                subject_id=automation.id,
-                data={'name': automation.name, 'error': 'User not found'},
-            )
+            await _finish_automation_run(app, automation, run_id, error='User not found')
             return
 
         # Re-gate the rehydrated owner: a demoted/deactivated or de-permissioned owner must not run.
@@ -519,14 +669,8 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             user.role != 'admin'
             and not await has_permission(user.id, 'features.automations', await Config.get('user.permissions'))
         ):
-            error = 'Owner no longer permitted to run automations'
-            await _record_run(automation.id, 'error', error=error)
-            await publish_event(
-                app,
-                EVENTS.AUTOMATION_RUN_FAILED,
-                actor=user,
-                subject_id=automation.id,
-                data={'name': automation.name, 'error': error},
+            await _finish_automation_run(
+                app, automation, run_id, user=user, error='Owner no longer permitted to run automations'
             )
             return
 
@@ -543,7 +687,7 @@ async def execute_automation(app, automation: AutomationModel) -> None:
 
         target = automation.data.get('target') or {}
         if target.get('type') == 'channel':
-            await _execute_channel_automation(app, automation, user, prompt, model_id, token)
+            await _execute_channel_automation(app, automation, user, prompt, model_id, token, run_id)
             return
 
         folder_id = automation.folder_id
@@ -601,16 +745,10 @@ async def execute_automation(app, automation: AutomationModel) -> None:
         )
 
         if not chat:
-            error = 'Failed to create chat'
-            await _record_run(automation.id, 'error', error=error)
-            await publish_event(
-                app,
-                EVENTS.AUTOMATION_RUN_FAILED,
-                actor=user,
-                subject_id=automation.id,
-                data={'name': automation.name, 'error': error},
-            )
+            await _finish_automation_run(app, automation, run_id, user=user, error='Failed to create chat')
             return
+
+        await AutomationRuns.set_chat_id(run_id, chat.id)
 
         # Notify frontend to refresh chat list
         from open_webui.socket.main import sio
@@ -624,6 +762,11 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             },
             room=f'user:{automation.user_id}',
         )
+
+        request = _build_request(app, token=token)
+        # CHOn: after a restart the model list can be empty; without it the
+        # run would go out without the model's tools, filters and features.
+        await _ensure_model_loaded(request, model_id, user)
 
         # Resolve model defaults (frontend does this, backend doesn't)
         tool_ids, features, filter_ids, terminal_id = await _resolve_model_defaults(app, model_id)
@@ -657,10 +800,49 @@ async def execute_automation(app, automation: AutomationModel) -> None:
 
         # Call the full chat completion pipeline (same as POST /api/chat/completions).
         # The handler reference is stored on app.state to avoid circular imports.
-        request = _build_request(app, token=token)
-        await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        result = await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
 
-        # Notify user
+        # CHOn: wait for the reply and record its real outcome. Before, the
+        # run was recorded as 'success' as soon as the reply had started.
+        error = await _await_chat_tasks(result) or await _chat_reply_error(chat.id, assistant_msg_id)
+
+        await _finish_automation_run(
+            app,
+            automation,
+            run_id,
+            user=user,
+            chat_id=chat.id,
+            error=error,
+            event_data={'chat_id': chat.id},
+        )
+
+    except Exception as e:
+        log.exception(f'Automation {automation.id} failed')
+        try:
+            await _finish_automation_run(app, automation, run_id, user=user, error=str(e) or type(e).__name__)
+        except Exception:
+            log.exception(f'Automation {automation.id}: failed to record the error')
+
+
+async def _finish_automation_run(
+    app,
+    automation: AutomationModel,
+    run_id: Optional[str],
+    user=None,
+    chat_id: Optional[str] = None,
+    error: Optional[str] = None,
+    event_data: Optional[dict] = None,
+) -> None:
+    """CHOn: record the final run status, notify the owner and publish the event."""
+    status = 'error' if error else 'success'
+    error = error[:4000] if error else None
+
+    if error:
+        log.warning('Automation %s run %s failed: %s', automation.id, run_id, error[:500])
+
+    await _record_run(automation.id, run_id, status, chat_id=chat_id, error=error)
+
+    if chat_id:
         from open_webui.socket.main import sio
 
         await sio.emit(
@@ -668,31 +850,21 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             {
                 'automation_id': automation.id,
                 'name': automation.name,
-                'chat_id': chat.id,
-                'status': 'success',
+                'chat_id': chat_id,
+                **({'message_id': event_data['message_id']} if event_data and 'message_id' in event_data else {}),
+                'status': status,
+                **({'error': error} if error else {}),
             },
             room=f'user:{automation.user_id}',
         )
 
-        await _record_run(automation.id, 'success', chat_id=chat.id)
-        await publish_event(
-            app,
-            EVENTS.AUTOMATION_RUN_COMPLETED,
-            actor=user,
-            subject_id=automation.id,
-            data={'name': automation.name, 'chat_id': chat.id},
-        )
-
-    except Exception as e:
-        log.exception(f'Automation {automation.id} failed')
-        error = str(e)[:4000]
-        await _record_run(automation.id, 'error', error=error)
-        await publish_event(
-            app,
-            EVENTS.AUTOMATION_RUN_FAILED,
-            subject_id=automation.id,
-            data={'name': automation.name, 'error': error},
-        )
+    await publish_event(
+        app,
+        EVENTS.AUTOMATION_RUN_FAILED if error else EVENTS.AUTOMATION_RUN_COMPLETED,
+        actor=user,
+        subject_id=automation.id,
+        data={'name': automation.name, **(event_data or {}), **({'error': error} if error else {})},
+    )
 
 
 ####################
@@ -782,10 +954,15 @@ async def _check_calendar_alerts(app) -> None:
 
 async def _record_run(
     automation_id: str,
+    run_id: Optional[str],
     status: str,
     chat_id: str = None,
     error: str = None,
 ):
-    """Insert a run record into automation_run."""
+    """Finish the 'running' run record, or insert one if there is none."""
     async with get_async_db() as db:
+        if run_id and await AutomationRuns.finish(run_id, status, chat_id=chat_id, error=error, db=db):
+            return
+        if run_id and not await Automations.get_by_id(automation_id, db=db):
+            return  # automation (and its runs) deleted while running
         await AutomationRuns.insert(automation_id, status, chat_id=chat_id, error=error, db=db)

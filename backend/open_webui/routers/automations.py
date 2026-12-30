@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import Optional
 
@@ -23,10 +22,12 @@ from open_webui.utils.chon_automation_folder import assign_default_folder
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.automations import (
-    execute_automation,
+    automation_timezone,
+    is_valid_timezone,
     next_n_runs_ns,
     next_run_ns,
     rrule_interval_seconds,
+    spawn_automation,
     validate_rrule,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -145,13 +146,37 @@ async def check_automation_channel_access(form_data: AutomationForm, user, db: A
         )
 
 
+def resolve_form_timezone(form_data: AutomationForm, user, existing: Optional[AutomationModel] = None) -> str:
+    """CHOn: set and return the timezone an automation's schedule runs in.
+
+    An explicit timezone in the request wins. Otherwise an existing
+    automation keeps the timezone it already has, so an edit from a browser
+    in another timezone does not move the schedule. New automations (and
+    legacy ones without a stored timezone) take the user's timezone.
+    """
+    tz = form_data.data.timezone
+    if tz:
+        if not is_valid_timezone(tz):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f'Unknown timezone: {tz}',
+            )
+    else:
+        tz = automation_timezone(existing.data if existing else None, user.timezone)
+    form_data.data.timezone = tz or None
+    return form_data.data.timezone
+
+
 async def enrich_automation(automation: AutomationModel, db: AsyncSession, tz: str = None) -> AutomationResponse:
-    """Full enrichment for single-item views (includes next_runs computation)."""
+    """Full enrichment for single-item views (includes next_runs computation).
+
+    CHOn: *tz* is only a fallback; the automation's stored timezone wins.
+    """
     last_run = await AutomationRuns.get_latest(automation.id, db=db)
     return AutomationResponse(
         **automation.model_dump(),
         last_run=last_run,
-        next_runs=next_n_runs_ns(automation.data['rrule'], tz=tz),
+        next_runs=next_n_runs_ns(automation.data['rrule'], tz=automation_timezone(automation.data, tz)),
     )
 
 
@@ -218,8 +243,9 @@ async def create_new_automation(
     await check_automation_channel_access(form_data, user, db)
     # CHOn: default destination is the user's "Automations" folder (created now if missing)
     await assign_default_folder(form_data, user.id)
+    tz = resolve_form_timezone(form_data, user)
     try:
-        validate_rrule(form_data.data.rrule, tz=user.timezone)
+        validate_rrule(form_data.data.rrule, tz=tz)
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -228,7 +254,6 @@ async def create_new_automation(
 
     await check_automation_limits(request, user, form_data.data.rrule, db, is_create=True)
 
-    tz = user.timezone
     automation = await Automations.insert(user.id, form_data, next_run_ns(form_data.data.rrule, tz=tz), db=db)
     response = await enrich_automation(automation, db, tz=tz)
     await publish_event(
@@ -279,9 +304,10 @@ async def update_automation_by_id(
     await check_automation_channel_access(form_data, user, db)
     # CHOn: default destination is the user's "Automations" folder (created now if missing)
     await assign_default_folder(form_data, user.id)
+    tz = resolve_form_timezone(form_data, user, existing=automation)
 
     try:
-        validate_rrule(form_data.data.rrule, tz=user.timezone)
+        validate_rrule(form_data.data.rrule, tz=tz)
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -290,7 +316,6 @@ async def update_automation_by_id(
 
     await check_automation_limits(request, user, form_data.data.rrule, db, is_create=False)
 
-    tz = user.timezone
     updated = await Automations.update_by_id(id, form_data, next_run_ns(form_data.data.rrule, tz=tz), db=db)
     response = await enrich_automation(updated, db, tz=tz)
     await publish_event(
@@ -318,7 +343,9 @@ async def toggle_automation_by_id(
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
     check_automation_access(automation, user)
-    toggled = await Automations.toggle(id, next_run_ns(automation.data['rrule'], tz=user.timezone), db=db)
+    toggled = await Automations.toggle(
+        id, next_run_ns(automation.data['rrule'], tz=automation_timezone(automation.data, user.timezone)), db=db
+    )
     response = await enrich_automation(toggled, db, tz=user.timezone)
     await publish_event(
         request,
@@ -346,7 +373,7 @@ async def run_automation_by_id(
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
     check_automation_access(automation, user)
-    asyncio.create_task(execute_automation(request.app, automation))
+    spawn_automation(request.app, automation)
     await publish_event(
         request,
         EVENTS.AUTOMATION_RUN_STARTED,

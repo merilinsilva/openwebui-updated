@@ -76,6 +76,10 @@ class AutomationData(BaseModel):
     rrule: str
     terminal: Optional[AutomationTerminalConfig] = None
     target: Optional[AutomationTarget] = None
+    # CHOn: IANA timezone the schedule is evaluated in. Fixed when the
+    # automation is saved, so a browser in another timezone (travel, VPN,
+    # remote desktop) no longer moves the schedule.
+    timezone: Optional[str] = None
 
 
 class AutomationModel(BaseModel):
@@ -286,13 +290,25 @@ class AutomationTable:
             await db.commit()
             return True
 
-    async def claim_due(self, now_ns: int, limit: int = 10, db: Optional[AsyncSession] = None) -> list[AutomationModel]:
+    async def claim_due(
+        self, now_ns: int, limit: int = 10, db: Optional[AsyncSession] = None
+    ) -> list[tuple[AutomationModel, str]]:
         """
         Atomically claim due automations for execution.
 
         Advances next_run_at immediately so the row can never be
         double-claimed. On PostgreSQL, uses FOR UPDATE SKIP LOCKED
         for zero-contention distributed work claiming.
+
+        CHOn: in the same transaction, a 'running' automation_run row is
+        inserted for every claimed automation, and (automation, run_id)
+        pairs are returned. A run whose replica dies mid-execution stays
+        'running' and is later marked as interrupted by
+        AutomationRuns.mark_stale_running, so it is never silently lost.
+
+        CHOn: an automation whose schedule cannot be evaluated is paused
+        and gets an error run instead of failing the whole batch on
+        every poll.
         """
         async with get_async_db_context(db) as db:
             stmt = (
@@ -323,13 +339,49 @@ class AutomationTable:
                 tz_result = await db.execute(select(User.id, User.timezone).where(User.id.in_(user_ids)))
                 timezone_by_user_id = {uid: tz for uid, tz in tz_result.all()}
 
+            claimed: list[tuple[Automation, str]] = []
             for row in rows:
                 row.last_run_at = now_ns
-                row.next_run_at = next_run_ns(row.data.get('rrule', ''), tz=timezone_by_user_id.get(row.user_id))
+                data = row.data or {}
+                # CHOn: the automation's own timezone wins; the owner's
+                # current timezone is only a fallback for legacy rows.
+                tz = data.get('timezone') or timezone_by_user_id.get(row.user_id)
+                try:
+                    next_at = next_run_ns(data.get('rrule', ''), tz=tz)
+                except Exception as e:
+                    log.error('Automation %s has an invalid schedule, pausing it: %s', row.id, e)
+                    row.is_active = False
+                    row.next_run_at = None
+                    db.add(
+                        AutomationRun(
+                            id=str(uuid4()),
+                            automation_id=row.id,
+                            status='error',
+                            error=f'Invalid schedule, automation paused: {e}'[:4000],
+                            created_at=int(time.time_ns()),
+                        )
+                    )
+                    continue
+
+                if tz and not data.get('timezone'):
+                    # Pin legacy automations to the timezone they run in now.
+                    row.data = {**data, 'timezone': tz}
+                row.next_run_at = next_at
+
+                run_id = str(uuid4())
+                db.add(
+                    AutomationRun(
+                        id=run_id,
+                        automation_id=row.id,
+                        status='running',
+                        created_at=int(time.time_ns()),
+                    )
+                )
+                claimed.append((row, run_id))
 
             await db.commit()
 
-            return [AutomationModel.model_validate(r) for r in rows]
+            return [(AutomationModel.model_validate(r), run_id) for r, run_id in claimed]
 
 
 ####################
@@ -358,6 +410,67 @@ class AutomationRunTable:
             db.add(row)
             await db.commit()
             return AutomationRunModel.model_validate(row)
+
+    async def finish(
+        self,
+        run_id: str,
+        status: str,
+        chat_id: Optional[str] = None,
+        error: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional[AutomationRunModel]:
+        """Set the final status of a run created as 'running'.
+
+        Returns None if the run no longer exists (automation deleted).
+        """
+        async with get_async_db_context(db) as db:
+            row = await db.get(AutomationRun, run_id)
+            if not row:
+                return None
+            row.status = status
+            if chat_id is not None:
+                row.chat_id = chat_id
+            row.error = error
+            await db.commit()
+            return AutomationRunModel.model_validate(row)
+
+    async def set_chat_id(self, run_id: str, chat_id: str, db: Optional[AsyncSession] = None) -> None:
+        """Link a still-running run to its chat, so an interrupted run shows where it stopped."""
+        async with get_async_db_context(db) as db:
+            await db.execute(update(AutomationRun).where(AutomationRun.id == run_id).values(chat_id=chat_id))
+            await db.commit()
+
+    async def mark_stale_running(
+        self, cutoff_ns: int, error: str, db: Optional[AsyncSession] = None
+    ) -> list[AutomationRunModel]:
+        """Mark runs still 'running' that started before cutoff_ns as errors.
+
+        Safe to call from every replica at once: each row is updated with a
+        status guard, and only the rows this call changed are returned.
+        """
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(AutomationRun.id).where(
+                    AutomationRun.status == 'running',
+                    AutomationRun.created_at < cutoff_ns,
+                )
+            )
+            ids = list(result.scalars().all())
+            changed_ids = []
+            for run_id in ids:
+                res = await db.execute(
+                    update(AutomationRun)
+                    .where(AutomationRun.id == run_id, AutomationRun.status == 'running')
+                    .values(status='error', error=error)
+                )
+                if res.rowcount:
+                    changed_ids.append(run_id)
+            await db.commit()
+
+            if not changed_ids:
+                return []
+            result = await db.execute(select(AutomationRun).where(AutomationRun.id.in_(changed_ids)))
+            return [AutomationRunModel.model_validate(r) for r in result.scalars().all()]
 
     async def get_latest(self, automation_id: str, db: Optional[AsyncSession] = None) -> Optional[AutomationRunModel]:
         async with get_async_db_context(db) as db:

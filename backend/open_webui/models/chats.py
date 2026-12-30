@@ -893,6 +893,23 @@ class ChatTable:
             if removed:
                 await self.delete_orphan_tags_for_user(list(removed), user.id, db=session)
 
+    async def set_chat_meta_value_by_id(self, id: str, key: str, value: Any) -> bool:
+        """Set one key in a chat's meta without touching updated_at, so
+        background bookkeeping (e.g. cached reference summaries) does not
+        reorder the sidebar."""
+        try:
+            async with get_async_db_context() as session:
+                row = (await session.execute(select(Chat.meta).filter_by(id=id))).one_or_none()
+                if row is None:
+                    return False
+                meta = row[0] or {}
+                await session.execute(update(Chat).filter_by(id=id).values(meta={**meta, key: value}))
+                await session.commit()
+                return True
+        except Exception:
+            log.exception('Failed to update chat meta')
+            return False
+
     async def get_chat_title_by_id(self, id: str) -> str | None:
         async with get_async_db_context() as session:
             result = await session.execute(select(Chat.title).filter_by(id=id))

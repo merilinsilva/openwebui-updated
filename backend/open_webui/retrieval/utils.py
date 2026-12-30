@@ -51,7 +51,7 @@ from open_webui.retrieval.web.utils import get_web_loader
 from open_webui.utils.access_control.files import get_owner_accessible_folder_files, has_access_to_file
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.headers import get_json_bearer_headers, include_user_info_headers
-from open_webui.utils.misc import get_content_from_message, get_message_list
+from open_webui.utils.chat_reference import get_chat_reference_summary
 
 log = logging.getLogger(__name__)
 
@@ -1344,6 +1344,7 @@ async def get_sources_from_items(
     hybrid_search,
     full_context=False,
     user: UserModel | None = None,
+    model_id: str | None = None,
 ):
     log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
 
@@ -1440,22 +1441,11 @@ async def get_sources_from_items(
                 has_read_access = folder and await has_folder_access(user.id, folder, 'read', db=None)
 
             if has_read_access:
-                messages_map = chat.chat.get('history', {}).get('messages', {})
-                message_id = chat.chat.get('history', {}).get('currentId')
-
-                if messages_map and message_id:
-                    # Reconstruct the message list in order
-                    message_list = get_message_list(messages_map, message_id)
-                    message_history = '\n'.join(
-                        [
-                            f'#### {m.get("role", "user").capitalize()}\n{get_content_from_message(m) or ""}\n'
-                            for m in message_list
-                        ]
-                    )
-
-                    # User has access to the chat
+                # Referenced chats are passed as a compact summary, never the full transcript.
+                summary = await get_chat_reference_summary(request, chat, user, model_id=model_id)
+                if summary:
                     query_result = {
-                        'documents': [[message_history]],
+                        'documents': [[summary]],
                         'metadatas': [[{'file_id': chat.id, 'name': chat.title}]],
                     }
 
