@@ -57,6 +57,7 @@
 		getUserPosition,
 		getUserTimezone,
 		getWeekday,
+		isAltEnterNewLine,
 		isValidHttpUrl
 	} from '$lib/utils';
 	import { uploadFileWithProgress, watchFileProcessStatus } from '$lib/apis/files';
@@ -2384,7 +2385,9 @@
 																const enterPressed =
 																	($settings?.ctrlEnterToSend ?? false)
 																		? (e.key === 'Enter' || e.keyCode === 13) && isCtrlPressed
-																		: (e.key === 'Enter' || e.keyCode === 13) && !e.shiftKey;
+																		: (e.key === 'Enter' || e.keyCode === 13) &&
+																			!e.shiftKey &&
+																			!isAltEnterNewLine(e);
 
 																if (enterPressed) {
 																	e.preventDefault();

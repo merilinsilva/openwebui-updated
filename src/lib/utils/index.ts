@@ -1391,6 +1391,15 @@ export const getCurrentDateTime = () => {
 	return `${getFormattedDate()} ${getFormattedTime()}`;
 };
 
+// CHOn: on Windows/Linux, Alt+Enter inserts a new line in the chat box
+// (in addition to Shift+Enter). Not on Mac, where Option+Enter keeps its
+// default behaviour. Ctrl/Cmd+Alt+Enter is excluded: it is the "Allow Tool
+// Call" shortcut, and AltGr on Windows is reported as Ctrl+Alt.
+export const isAltEnterNewLine = (event: KeyboardEvent): boolean => {
+	const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+	return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !isMac;
+};
+
 // Get the user's timezone
 export const getUserTimezone = () => {
 	return Intl.DateTimeFormat().resolvedOptions().timeZone;

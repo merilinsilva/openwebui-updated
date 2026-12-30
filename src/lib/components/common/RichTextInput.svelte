@@ -31,6 +31,7 @@
 
 	import TurndownService from 'turndown';
 	import { gfm } from '@joplin/turndown-plugin-gfm';
+	import { isAltEnterNewLine } from '$lib/utils';
 	const turndownService = new TurndownService({
 		codeBlockStyle: 'fenced',
 		headingStyle: 'atx'
@@ -1125,7 +1126,8 @@
 								const lineStart = $from.before($from.depth);
 								const lineEnd = $from.after($from.depth);
 								const lineText = state.doc.textBetween(lineStart, lineEnd, '\n', '\0').trim();
-								if (event.shiftKey && !isCtrlPressed) {
+								// CHOn: Alt+Enter (Windows/Linux) inserts a new line like Shift+Enter
+								if ((event.shiftKey || isAltEnterNewLine(event)) && !isCtrlPressed) {
 									if (lineText.startsWith('```')) {
 										// Fix GitHub issue #16337: prevent backtick removal for lines starting with ```
 										return false; // Let ProseMirror handle the Enter key normally
@@ -1157,7 +1159,12 @@
 
 							// Handle shift + Enter for a line break
 							if (shiftEnter) {
-								if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.metaKey) {
+								if (
+									event.key === 'Enter' &&
+									(event.shiftKey || isAltEnterNewLine(event)) &&
+									!event.ctrlKey &&
+									!event.metaKey
+								) {
 									editor.commands.setHardBreak(); // Insert a hard break
 									view.dispatch(view.state.tr.scrollIntoView()); // Move viewport to the cursor
 									event.preventDefault();
